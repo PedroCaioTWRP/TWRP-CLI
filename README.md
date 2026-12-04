@@ -25,7 +25,7 @@ de dispositivos Android e USB/OTG.
 ## Instalação
 
 ```bash
-git clone https://github.com/USUARIO/TWRP-CLI.git
+git clone https://github.com/PedroCaioTWRP/TWRP-CLI.git
 cd TWRP-CLI
 bash install.sh
 ```
