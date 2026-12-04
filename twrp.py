@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 import os
 import sys
-import time
 import json
+import time
 import shutil
+import zipfile
 import threading
 import subprocess
 from datetime import datetime
@@ -18,24 +19,32 @@ BOLD = "\033[1m"
 RESET = "\033[0m"
 
 APP = "TWRP"
-VERSION = "5.0"
+VERSION = "6.0.0"
 running = True
 last_devices = set()
 last_usb = set()
-lock = threading.Lock()
+monitor_lock = threading.Lock()
 
 
-def command(args, timeout=5):
+def command(args, timeout=6):
     try:
-        p = subprocess.run(
+        result = subprocess.run(
             args,
             capture_output=True,
             text=True,
             timeout=timeout
         )
-        return p.stdout.strip()
+        return result.stdout.strip()
+    except FileNotFoundError:
+        return ""
+    except subprocess.TimeoutExpired:
+        return ""
     except Exception:
         return ""
+
+
+def clear():
+    os.system("clear")
 
 
 def banner():
@@ -44,29 +53,29 @@ def banner():
      ██║   ██║    ██║██╔══██╗██╔══██╗
      ██║   ██║ █╗ ██║██████╔╝██████╔╝
      ██║   ██║███╗██║██╔═══╝ ██╔═══╝
-     ██║   ╚███╔███╔╝██║     ██║
-     ╚═╝    ╚══╝╚══╝ ╚═╝     ╚═╝
+     ╚███╔███╔╝██║     ██║
+      ╚═╝  ╚══╝ ╚═╝     ╚═╝
 """ + RESET)
-    print(WHITE + "       TWRP DEVICE MANAGER CLI" + RESET)
-    print(GRAY + f"       Version {VERSION} | Android / Termux" + RESET)
-    print(BLUE + "  ----------------------------------------" + RESET)
+    print(WHITE + "          TWRP DEVICE MANAGER CLI" + RESET)
+    print(GRAY + f"          Version {VERSION} | Android / Termux" + RESET)
+    print(BLUE + "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" + RESET)
 
 
 def prompt():
-    return (
-        BLUE + BOLD + "TWRP" +
-        GRAY + "@termux" +
-        WHITE + " ❯ " + RESET
-    )
+    return BLUE + BOLD + "TWRP" + GRAY + "@termux" + WHITE + " ❯ " + RESET
 
 
-def title(text):
-    print("\n" + BLUE + BOLD + "== " + text + " ==" + RESET)
+def title(value):
+    print("\n" + BLUE + BOLD + "━━ " + value + " ━━" + RESET)
+
+
+def pause():
+    input("\n" + GRAY + "Pressione ENTER para continuar..." + RESET)
 
 
 def read_file(path):
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return f.read().strip()
     except Exception:
         return ""
@@ -75,40 +84,50 @@ def read_file(path):
 def get_usb_devices():
     found = set()
 
-    output = command(["termux-usb", "-l"])
-    if output:
-        try:
-            data = json.loads(output)
-            if isinstance(data, list):
-                for item in data:
-                    if isinstance(item, dict):
-                        found.add(
-                            str(item.get("device", item.get("path", item)))
-                        )
-                    else:
-                        found.add(str(item))
-        except Exception:
-            for line in output.splitlines():
-                if line.strip():
-                    found.add(line.strip())
+    if shutil.which("termux-usb"):
+        output = command(["termux-usb", "-l"])
+        if output:
+            try:
+                data = json.loads(output)
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict):
+                            found.add(str(item.get("device", item.get("path", item))))
+                        else:
+                            found.add(str(item))
+            except Exception:
+                for line in output.splitlines():
+                    if line.strip():
+                        found.add(line.strip())
 
     base = "/sys/bus/usb/devices"
     if os.path.isdir(base):
-        for item in os.listdir(base):
-            path = os.path.join(base, item)
-            vendor = read_file(path + "/idVendor")
-            product = read_file(path + "/idProduct")
+        try:
+            for item in os.listdir(base):
+                path = os.path.join(base, item)
+                vendor = read_file(path + "/idVendor")
+                product = read_file(path + "/idProduct")
+                manufacturer = read_file(path + "/manufacturer")
+                product_name = read_file(path + "/product")
 
-            if vendor or product:
-                found.add(
-                    f"{item} VID:{vendor or '?'} PID:{product or '?'}"
-                )
+                if vendor or product:
+                    description = (
+                        f"{item} | VID:{vendor or '?'} "
+                        f"PID:{product or '?'}"
+                    )
+                    if manufacturer:
+                        description += f" | {manufacturer}"
+                    if product_name:
+                        description += f" | {product_name}"
+                    found.add(description)
+        except Exception:
+            pass
 
     return found
 
 
 def adb_devices():
-    output = command(["adb", "devices"], timeout=6)
+    output = command(["adb", "devices"], timeout=8)
     devices = set()
 
     if not output:
@@ -122,20 +141,26 @@ def adb_devices():
     return devices
 
 
+def adb_property(serial, prop):
+    return command([
+        "adb", "-s", serial, "shell", "getprop", prop
+    ], timeout=6)
+
+
 def device_info(serial):
-    def prop(name):
-        return command([
-            "adb", "-s", serial, "shell", "getprop", name
-        ], timeout=5)
+    manufacturer = adb_property(serial, "ro.product.manufacturer")
+    brand = adb_property(serial, "ro.product.brand")
+    model = adb_property(serial, "ro.product.model")
+    device = adb_property(serial, "ro.product.device")
+    android = adb_property(serial, "ro.build.version.release")
 
-    manufacturer = prop("ro.product.manufacturer")
-    brand = prop("ro.product.brand")
-    model = prop("ro.product.model")
-
-    print("\n" + GREEN + "[TWRP] DISPOSITIVO RECONHECIDO" + RESET)
-    print("  Fabricante:  " + (manufacturer or "Desconhecido"))
-    print("  Marca:       " + (brand or "Desconhecida"))
-    print("  Modelo:      " + (model or "Desconhecido"))
+    print("\n" + GREEN + "┌── DISPOSITIVO RECONHECIDO ──" + RESET)
+    print("  Fabricante: " + (manufacturer or "Desconhecido"))
+    print("  Marca:      " + (brand or "Desconhecida"))
+    print("  Modelo:     " + (model or "Desconhecido"))
+    print("  Codinome:   " + (device or "Desconhecido"))
+    print("  Android:    " + (android or "Desconhecido"))
+    print(GREEN + "└─────────────────────────────" + RESET)
 
 
 def monitor():
@@ -146,7 +171,7 @@ def monitor():
             devices = adb_devices()
             usb = get_usb_devices()
 
-            with lock:
+            with monitor_lock:
                 added = devices - last_devices
                 removed = last_devices - devices
                 usb_added = usb - last_usb
@@ -154,52 +179,27 @@ def monitor():
 
                 for serial, status in added:
                     if status == "device":
-                        print(
-                            "\n" + GREEN +
-                            "[USB] NOVO CELULAR DETECTADO" +
-                            RESET
-                        )
+                        print("\n" + GREEN + "[ADB] NOVO DISPOSITIVO AUTORIZADO" + RESET)
                         device_info(serial)
-
                     elif status == "unauthorized":
-                        print(
-                            "\n" + YELLOW +
-                            "[USB] ADB AGUARDANDO AUTORIZAÇÃO" +
-                            RESET
-                        )
-
+                        print("\n" + YELLOW + "[ADB] Aguardando autorização no aparelho." + RESET)
                     else:
-                        print(
-                            "\n[USB] Dispositivo: " +
-                            serial + " (" + status + ")"
-                        )
+                        print(f"\n{YELLOW}[ADB] {serial}: {status}{RESET}")
 
                 for serial, status in removed:
-                    print(
-                        "\n" + YELLOW +
-                        "[USB] DISPOSITIVO DESCONECTADO" +
-                        RESET
-                    )
+                    print(f"\n{YELLOW}[ADB] Dispositivo desconectado: {serial}{RESET}")
 
                 for item in usb_added:
-                    print(
-                        "\n" + BLUE +
-                        "[USB/OTG] NOVO DISPOSITIVO USB: " +
-                        item + RESET
-                    )
+                    print(f"\n{BLUE}[USB/OTG] Conectado: {item}{RESET}")
 
                 for item in usb_removed:
-                    print(
-                        "\n" + YELLOW +
-                        "[USB/OTG] USB REMOVIDO: " +
-                        item + RESET
-                    )
+                    print(f"\n{YELLOW}[USB/OTG] Desconectado: {item}{RESET}")
 
                 last_devices = devices
                 last_usb = usb
 
-        except Exception as e:
-            print("\n[MONITOR] " + str(e))
+        except Exception as error:
+            print("\n" + RED + "[MONITOR] " + str(error) + RESET)
 
         time.sleep(2)
 
@@ -207,83 +207,138 @@ def monitor():
 def usb_status():
     title("USB / OTG SCANNER")
 
-    print(
-        "USB state:",
-        command(["getprop", "sys.usb.state"]) or "Indisponível"
-    )
+    print("Estado USB do Android:")
+    print(" ", command(["getprop", "sys.usb.state"]) or "Indisponível")
 
-    print("\nDispositivos USB:")
-    devices = get_usb_devices()
+    print("\nDispositivos USB detectados:")
+    usb = get_usb_devices()
 
-    if devices:
-        for item in sorted(devices):
-            print("  -", item)
+    if usb:
+        for item in sorted(usb):
+            print("  •", item)
     else:
-        print("  Nenhum dispositivo USB identificado.")
+        print("  Nenhum dispositivo USB visível para o Termux.")
+        print(GRAY + "  Acesso ao USB pode depender do Android e do Termux:API." + RESET)
 
-    print("\nADB:")
+    print("\nConexões ADB:")
     devices = adb_devices()
 
     if devices:
-        for serial, status in devices:
-            print("  -", serial, status)
+        for serial, status in sorted(devices):
+            print(f"  • {serial}: {status}")
             if status == "device":
                 device_info(serial)
     else:
         print("  Nenhum dispositivo ADB encontrado.")
 
+    print("\n" + GRAY + "VID/PID identifica o USB; modelo completo exige ADB autorizado." + RESET)
+
 
 def storage_info():
     title("STORAGE INFORMATION")
-    print(command(["df", "-h"]) or "Não foi possível consultar.")
+    print(command(["df", "-h"]) or "Não foi possível consultar o armazenamento.")
 
 
 def file_browser():
     title("FILE BROWSER")
+    default_path = os.path.expanduser("~")
+    path = input(f"Diretório [{default_path}]: ").strip() or default_path
 
-    path = input("Diretório [HOME]: ").strip()
-    path = path or os.path.expanduser("~")
+    while True:
+        if not os.path.isdir(path):
+            print(RED + "Diretório não encontrado." + RESET)
+            return
 
-    if not os.path.isdir(path):
-        print(RED + "Diretório não encontrado." + RESET)
-        return
+        print("\n" + BLUE + "Local: " + path + RESET)
 
-    try:
-        for item in os.listdir(path):
+        try:
+            entries = sorted(os.listdir(path), key=str.lower)
+        except PermissionError:
+            print(RED + "Sem permissão para acessar este diretório." + RESET)
+            return
+        except Exception as error:
+            print("Erro:", error)
+            return
+
+        for index, item in enumerate(entries, 1):
             full = os.path.join(path, item)
-            prefix = "[DIR] " if os.path.isdir(full) else "[FILE]"
-            print(prefix, item)
+            kind = "[DIR] " if os.path.isdir(full) else "[FILE]"
+            print(f"  {index:>3}. {kind} {item}")
 
-    except Exception as e:
-        print("Erro:", e)
+        print("\n  [..] Voltar")
+        print("  [0]  Sair")
+        choice = input(prompt()).strip()
+
+        if choice == "0":
+            return
+        if choice == "..":
+            parent = os.path.dirname(path)
+            if parent and parent != path:
+                path = parent
+            continue
+
+        if not choice.isdigit():
+            print(YELLOW + "Escolha inválida." + RESET)
+            continue
+
+        number = int(choice)
+        if number < 1 or number > len(entries):
+            print(YELLOW + "Número fora da lista." + RESET)
+            continue
+
+        selected = os.path.join(path, entries[number - 1])
+        if os.path.isdir(selected):
+            path = selected
+        else:
+            print("\nArquivo:", selected)
+            print("Tamanho:", os.path.getsize(selected), "bytes")
+            print(GRAY + "Este navegador apenas lista e consulta arquivos." + RESET)
 
 
 def zip_analyzer():
     title("ZIP ANALYZER")
-
-    path = input("Caminho do ZIP: ").strip()
+    path = input("Caminho do arquivo ZIP: ").strip()
 
     if not os.path.isfile(path):
-        print("Arquivo não encontrado.")
+        print(RED + "Arquivo não encontrado." + RESET)
         return
 
-    if not shutil.which("unzip"):
-        print("Instale com: pkg install unzip")
-        return
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            entries = archive.infolist()
+            print("\nArquivo:", path)
+            print("Quantidade de itens:", len(entries))
+            print("Tamanho compactado:", os.path.getsize(path), "bytes")
+            print("\nConteúdo:")
 
-    print(command(["unzip", "-l", path], timeout=15))
+            for item in entries[:200]:
+                kind = "DIR " if item.is_dir() else "FILE"
+                print(f"  [{kind}] {item.filename} ({item.file_size} bytes)")
+
+            if len(entries) > 200:
+                print(f"\n... mais {len(entries) - 200} itens.")
+
+            bad = archive.testzip()
+            if bad:
+                print(RED + "\nVerificação: possível erro no item " + bad + RESET)
+            else:
+                print(GREEN + "\nVerificação ZIP: OK" + RESET)
+
+    except zipfile.BadZipFile:
+        print(RED + "O arquivo não é um ZIP válido ou está danificado." + RESET)
+    except Exception as error:
+        print(RED + "Erro: " + str(error) + RESET)
 
 
 def image_inspector():
     title("IMAGE INSPECTOR")
-
     path = input("Caminho da imagem: ").strip()
 
     if not os.path.isfile(path):
-        print("Arquivo não encontrado.")
+        print(RED + "Arquivo não encontrado." + RESET)
         return
 
-    print("Arquivo:", path)
+    print("\nArquivo:", path)
     print("Tamanho:", os.path.getsize(path), "bytes")
     print("Tipo:", command(["file", path]) or "Não identificado")
 
@@ -292,52 +347,68 @@ def system_info():
     title("SYSTEM INFORMATION")
 
     props = [
-        "ro.product.manufacturer",
-        "ro.product.model",
-        "ro.product.device",
-        "ro.build.version.release",
-        "ro.build.version.sdk",
-        "ro.build.version.security_patch"
+        ("Fabricante", "ro.product.manufacturer"),
+        ("Marca", "ro.product.brand"),
+        ("Modelo", "ro.product.model"),
+        ("Dispositivo", "ro.product.device"),
+        ("Android", "ro.build.version.release"),
+        ("SDK", "ro.build.version.sdk"),
+        ("Patch de segurança", "ro.build.version.security_patch"),
+        ("Estado USB", "sys.usb.state"),
+        ("Arquitetura", "ro.product.cpu.abi")
     ]
 
-    for key in props:
-        print(
-            key + ": " +
-            (command(["getprop", key]) or "N/A")
-        )
+    for label, key in props:
+        value = command(["getprop", key]) or "N/A"
+        print(f"{label:22}: {value}")
 
 
 def device_information():
     title("CONNECTED DEVICES")
-
     devices = adb_devices()
 
     if not devices:
-        print("Nenhum dispositivo ADB autorizado.")
-        print(
-            "Confira a depuração USB e a autorização "
-            "no outro aparelho."
-        )
+        print("Nenhum dispositivo ADB encontrado.")
+        print("Ative a depuração USB no aparelho conectado e autorize a conexão.")
         return
 
-    for serial, status in devices:
-        print("\nStatus:", status)
+    for serial, status in sorted(devices):
+        print(f"\nSerial: {serial}")
+        print("Status:", status)
 
         if status == "device":
             device_info(serial)
+        elif status == "unauthorized":
+            print(YELLOW + "Autorize a depuração USB na tela do aparelho." + RESET)
+        elif status == "offline":
+            print(YELLOW + "O dispositivo está offline para ADB." + RESET)
 
 
 def settings():
     title("SETTINGS")
-
-    print("Intervalo do monitor: 2 segundos")
-    print("Detecção automática: ativa")
-    print("Interface: TWRP CLI")
-    print("Modo: leitura e diagnóstico")
-    print("Reconhecimento: fabricante, marca e modelo")
+    print("Aplicativo:              TWRP Device Manager CLI")
+    print("Versão:                  " + VERSION)
+    print("Monitor USB:             ativo")
+    print("Intervalo de verificação: 2 segundos")
+    print("Reconhecimento ADB:      fabricante, marca e modelo")
+    print("Modo:                    diagnóstico e leitura")
+    print("Root:                    não necessário")
+    print("Recovery oficial:        não é um recovery TWRP")
 
 
 def menu():
+    actions = {
+        "1": device_information,
+        "2": usb_status,
+        "3": device_information,
+        "4": storage_info,
+        "5": file_browser,
+        "6": zip_analyzer,
+        "7": image_inspector,
+        "8": system_info,
+        "9": settings
+    }
+
     while True:
         print("\n" + BLUE + "┌──────────────────────────────────────┐")
         print("│          TWRP CONTROL PANEL          │")
@@ -356,25 +427,13 @@ def menu():
 
         choice = input(prompt()).strip()
 
-        actions = {
-            "1": device_information,
-            "2": usb_status,
-            "3": device_information,
-            "4": storage_info,
-            "5": file_browser,
-            "6": zip_analyzer,
-            "7": image_inspector,
-            "8": system_info,
-            "9": settings
-        }
-
         if choice == "0":
             return
 
         action = actions.get(choice)
-
         if action:
             action()
+            pause()
         else:
             print(RED + "Opção inválida." + RESET)
 
@@ -382,29 +441,25 @@ def menu():
 def main():
     global running
 
+    clear()
     banner()
+    print(GREEN + "[USB AUTO-DETECT] ATIVO" + RESET)
+    print(YELLOW + "[USB] Monitorando conexões..." + RESET)
+    print(GRAY + "Conecte um aparelho; o reconhecimento do modelo depende do ADB." + RESET)
 
-    print(GREEN + "[USB AUTO-DETECT] ACTIVE" + RESET)
-    print(YELLOW + "[USB] Aguardando dispositivos..." + RESET)
-
-    thread = threading.Thread(
-        target=monitor,
-        daemon=True
-    )
+    thread = threading.Thread(target=monitor, daemon=True)
     thread.start()
 
     try:
         menu()
-
     finally:
         running = False
-        print("\n" + BLUE + "TWRP encerrado." + RESET)
+        print("\n" + BLUE + "TWRP CLI encerrado." + RESET)
 
 
 if __name__ == "__main__":
     try:
         main()
-
     except KeyboardInterrupt:
         running = False
-        print("\nTWRP interrompido.")
+        print("\n" + YELLOW + "TWRP interrompido." + RESET)

@@ -1,0 +1,2 @@
+# TWRP CLI 6.0.0
+# Dependências principais fornecidas pelo Termux
