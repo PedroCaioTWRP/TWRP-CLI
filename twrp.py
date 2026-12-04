@@ -19,7 +19,7 @@ BOLD = "\033[1m"
 RESET = "\033[0m"
 
 APP = "TWRP"
-VERSION = "6.0.0"
+VERSION = "6.0.1"
 running = True
 last_devices = set()
 last_usb = set()
